@@ -10,6 +10,7 @@ import requests
 from google.auth import identity_pool
 from google.cloud import storage
 from google.cloud.exceptions import NotFound
+from replit.object_storage._azure import _AzureBlobBackend, _fetch_azure_token_config
 from replit.object_storage._config import REPLIT_ADC, REPLIT_DEFAULT_BUCKET_URL
 from replit.object_storage.errors import (
   DefaultBucketError,
@@ -34,7 +35,9 @@ class Client:
   - `UnauthorizedError`: If the requested operation is not allowed.
   """
 
-  __gcs_client: storage.Client
+  __gcs_client: Optional[storage.Client] = None
+  __azure_backend: Optional[_AzureBlobBackend] = None
+  __backend_resolved: bool = False
 
   __bucket_id: Optional[str] = None
   __gcs_bucket_handle: Optional[storage.Bucket] = None
@@ -47,10 +50,11 @@ class Client:
             If no ID is defined, the Repl / Deployment's default bucket will be
             used.
     """
-    creds = identity_pool.Credentials(**REPLIT_ADC)
     if bucket_id:
       self.__bucket_id = bucket_id
-    self.__gcs_client = storage.Client(credentials=creds, project="")
+    self.__gcs_client = None
+    self.__azure_backend = None
+    self.__backend_resolved = False
     self.__gcs_bucket_handle = None
 
   @_google_error_handler
@@ -66,6 +70,11 @@ class Client:
     Raises:
         ObjectNotFoundError: If the source object could not be found.
     """
+    azure = self.__resolve_backend()
+    if azure is not None:
+      azure.copy(self.__resolve_bucket_id(), object_name, dest_object_name)
+      return
+
     source_object = self.__object(object_name)
     bucket = self.__bucket()
     bucket.copy_blob(
@@ -86,6 +95,15 @@ class Client:
     Raises:
         ObjectNotFoundError: If the object could not be found.
     """
+    azure = self.__resolve_backend()
+    if azure is not None:
+      azure.delete(
+        self.__resolve_bucket_id(),
+        object_name,
+        ignore_not_found=ignore_not_found,
+      )
+      return
+
     try:
       return self.__object(object_name).delete()
     except NotFound as err:
@@ -106,6 +124,10 @@ class Client:
     Raises:
         ObjectNotFoundError: If the object could not be found.
     """
+    azure = self.__resolve_backend()
+    if azure is not None:
+      return azure.download_as_bytes(self.__resolve_bucket_id(), object_name)
+
     return self.__object(object_name).download_as_bytes()
 
   @_google_error_handler
@@ -121,6 +143,10 @@ class Client:
     Raises:
         ObjectNotFoundError: If the object could not be found.
     """
+    azure = self.__resolve_backend()
+    if azure is not None:
+      return azure.download_as_text(self.__resolve_bucket_id(), object_name)
+
     return self.__object(object_name).download_as_text()
 
   @_google_error_handler
@@ -134,6 +160,13 @@ class Client:
     Raises:
         ObjectNotFoundError: If the object could not be found.
     """
+    azure = self.__resolve_backend()
+    if azure is not None:
+      azure.download_to_filename(
+        self.__resolve_bucket_id(), object_name, dest_filename
+      )
+      return
+
     return self.__object(object_name).download_to_filename(dest_filename)
 
   @_google_error_handler
@@ -146,6 +179,10 @@ class Client:
     Returns:
         Whether or not the object exists.
     """
+    azure = self.__resolve_backend()
+    if azure is not None:
+      return azure.exists(self.__resolve_bucket_id(), object_name)
+
     return self.__object(object_name).exists()
 
   @_google_error_handler
@@ -176,6 +213,17 @@ class Client:
     Returns:
         A list of objects matching the given query parameters. 
     """
+    azure = self.__resolve_backend()
+    if azure is not None:
+      return azure.list(
+        self.__resolve_bucket_id(),
+        end_offset=end_offset,
+        match_glob=match_glob,
+        max_results=max_results,
+        prefix=prefix,
+        start_offset=start_offset,
+      )
+
     iter = self.__bucket().list_blobs(
         end_offset=end_offset,
         match_glob=match_glob,
@@ -194,6 +242,13 @@ class Client:
         dest_object_name: The name of the object to be uploaded.
         src_filename: The filename of a file on the local disk
     """
+    azure = self.__resolve_backend()
+    if azure is not None:
+      azure.upload_from_filename(
+        self.__resolve_bucket_id(), dest_object_name, src_filename
+      )
+      return
+
     self.__object(dest_object_name).upload_from_filename(src_filename)
 
   @_google_error_handler
@@ -204,6 +259,13 @@ class Client:
         dest_object_name: The name of the object to be uploaded.
         src_data: The bytes to be uploaded.
     """
+    azure = self.__resolve_backend()
+    if azure is not None:
+      azure.upload_from_bytes(
+        self.__resolve_bucket_id(), dest_object_name, src_data
+      )
+      return
+
     self.__object(dest_object_name).upload_from_string(src_data)
 
   @_google_error_handler
@@ -218,7 +280,30 @@ class Client:
         dest_object_name: The name of the object to be uploaded.
         src_data: The text to be uploaded.
     """
+    azure = self.__resolve_backend()
+    if azure is not None:
+      azure.upload_from_text(
+        self.__resolve_bucket_id(), dest_object_name, src_data
+      )
+      return
+
     self.__object(dest_object_name).upload_from_string(src_data)
+
+  def __resolve_backend(self) -> Optional[_AzureBlobBackend]:
+    if not self.__backend_resolved:
+      self.__backend_resolved = True
+      azure_config = _fetch_azure_token_config()
+      if azure_config is not None:
+        self.__azure_backend = _AzureBlobBackend(azure_config)
+      else:
+        creds = identity_pool.Credentials(**REPLIT_ADC)
+        self.__gcs_client = storage.Client(credentials=creds, project="")
+    return self.__azure_backend
+
+  def __resolve_bucket_id(self) -> str:
+    if self.__bucket_id is None:
+      self.__bucket_id = self.__get_default_bucket_id()
+    return self.__bucket_id
 
   def __bucket(self) -> storage.Bucket:
     if self.__gcs_bucket_handle is None:
@@ -229,9 +314,9 @@ class Client:
     return self.__bucket().blob(object_name)
 
   def __get_bucket_handle(self) -> storage.Bucket:
-    if self.__bucket_id is None:
-      self.__bucket_id = self.__get_default_bucket_id()
-    return self.__gcs_client.bucket(self.__bucket_id)
+    bucket_id = self.__resolve_bucket_id()
+    assert self.__gcs_client is not None
+    return self.__gcs_client.bucket(bucket_id)
 
   @staticmethod
   def __get_default_bucket_id() -> str:
